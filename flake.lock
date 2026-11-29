@@ -588,11 +588,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795309245,
-        "narHash": "sha256-4GTiKaRwfQ7JWnJc0dlkqH3WMWxfUF1m0FQm99DCLdc=",
+        "lastModified": 1795983142,
+        "narHash": "sha256-FUyxQrUUxR8kHoZ+nNeZtZ8zGbOPCYgmumf8wDJyJSA=",
         "owner": "peasant-labs",
         "repo": "infra",
-        "rev": "264ffc072109253d017fea4798fcaba4982e31d1",
+        "rev": "2a0da3a05659beae2a85ad42b30bd204d32feab5",
         "type": "github"
       },
       "original": {
