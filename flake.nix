@@ -496,6 +496,14 @@
           flowX13Config = self.nixosConfigurations.flowX13.config;
         };
 
+        runner-vm-image-sync = import ./checks/runner-vm-image-sync.nix {
+          inherit pkgs;
+          desktopConfig = self.nixosConfigurations.desktop.config;
+          disabledConfig = (self.nixosConfigurations.desktop.extendModules {
+            modules = [ { CUSTOM.virtualisation.runner-vm.imageSync.enable = lib.mkForce false; } ];
+          }).config;
+        };
+
         flowX13-gpu-profiles =
         let
           base = self.nixosConfigurations.flowX13.config;
