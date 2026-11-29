@@ -88,6 +88,16 @@ in
       type = types.str;
       description = "Host directory holding this slot's container-store disk image.";
     };
+    imageSyncEnable = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Whether to mount the synced runner image share at /run/runner-image.";
+    };
+    imageHostPath = mkOption {
+      type = types.str;
+      default = "/var/lib/runner-vm/image";
+      description = "Host directory holding synced runner image tarballs.";
+    };
     runnerImage = mkOption {
       type = types.package;
       description = "Docker-archive tarball loaded into podman at boot.";
@@ -186,7 +196,15 @@ in
           # host directory through a remount.
           readOnly = true;
         }
-      ];
+      ] ++ lib.optional cfg.imageSyncEnable {
+        tag = "image";
+        source = cfg.imageHostPath;
+        mountPoint = "/run/runner-image";
+        proto = "virtiofs";
+        # Read-only at the server: even guest root cannot write back into the
+        # host directory through a remount.
+        readOnly = true;
+      };
       # Container storage, the runner install, the workspace and job temp
       # files live on this scratch volume, not the tmpfs root: the runner image
       # alone is ~1.4 GiB uncompressed and the root is half the guest's RAM.
@@ -214,6 +232,11 @@ in
       fsType = "virtiofs";
       options = [ "ro" "nofail" "x-systemd.mount-timeout=10" ];
     };
+    fileSystems."/run/runner-image" = lib.mkIf cfg.imageSyncEnable {
+      device = "image";
+      fsType = "virtiofs";
+      options = [ "ro" "nofail" "x-systemd.mount-timeout=10" ];
+    };
 
     networking.useNetworkd = true;
     systemd.network.enable = true;
@@ -234,13 +257,18 @@ in
       linkConfig.RequiredForOnline = "routable";
     };
 
-    # The shared cache and the read-only JIT directory are the only host paths
-    # a job VM may see. A new share would expose host state to untrusted job
-    # code, so adding one must be a deliberate change to this assertion.
+    # The shared cache, the read-only JIT directory, and (when imageSyncEnable is
+    # set) the read-only synced image directory are the only host paths a job VM
+    # may see. A new share would expose host state to untrusted job code, so
+    # adding one must be a deliberate change to this assertion.
     assertions = [
       {
-        assertion = lib.sort lib.lessThan (map (s: s.tag) config.microvm.shares) == [ "cache" "jit" ];
-        message = "runner-vm guest: only the 'cache' and 'jit' shares may reach a job VM, found: "
+        assertion =
+          let
+            expected = if cfg.imageSyncEnable then [ "cache" "image" "jit" ] else [ "cache" "jit" ];
+          in
+          lib.sort lib.lessThan (map (s: s.tag) config.microvm.shares) == expected;
+        message = "runner-vm guest: unexpected shares reaching job VM, found: "
           + lib.concatMapStringsSep ", " (s: s.tag) config.microvm.shares;
       }
     ];
@@ -285,7 +313,8 @@ in
       description = "Load the baked runner image into podman";
       wantedBy = [ "multi-user.target" ];
       requires = [ "systemd-growfs@var-lib-containers.service" ];
-      after = [ "local-fs.target" "systemd-growfs@var-lib-containers.service" ];
+      after = [ "local-fs.target" "systemd-growfs@var-lib-containers.service" ]
+        ++ lib.optional cfg.imageSyncEnable "run-runner-image.mount";
       # Power off if growth or image loading fails, so a slot cannot wedge.
       unitConfig.OnFailure = [ "poweroff.target" ];
       serviceConfig = {
@@ -304,7 +333,19 @@ in
         # preallocates the disk, so the freed blocks stay reserved to this slot;
         # do not trim here or the reservation becomes sparse again.
         rm -rf /var/lib/containers/storage ${runnerRoot}
+      '' + (if cfg.imageSyncEnable then ''
+        image_path=${cfg.runnerImage}
+        if [ -e /run/runner-image/current ]; then
+          resolved="$(readlink -f /run/runner-image/current)"
+          echo "runner-image-load: using synced image $(basename "$resolved") from /run/runner-image/current"
+          image_path="$resolved"
+        else
+          echo "runner-image-load: /run/runner-image/current missing, using baked image $(basename "$image_path")"
+        fi
+        "$podman" load -i "$image_path"
+      '' else ''
         "$podman" load -i ${cfg.runnerImage}
+      '') + ''
         # Copy the runner install out of the image to the shared-path runner
         # root (see runnerRoot).
         mnt="$("$podman" image mount ${cfg.runnerImageName})"

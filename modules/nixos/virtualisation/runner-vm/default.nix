@@ -17,6 +17,144 @@ let
 
   # Locally administered MACs, one per slot.
   macFor = i: "02:00:00:00:01:${lib.fixedWidthString 2 "0" (lib.toLower (lib.toHexString i))}";
+
+  imageSyncScript = pkgs.writeShellApplication {
+    name = "microvm-runner-image-sync";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.cosign
+      pkgs.curl
+      pkgs.findutils
+      pkgs.gnugrep
+      pkgs.skopeo
+    ];
+    text = ''
+      set -euo pipefail
+
+      sync_dir="''${SYNC_DIR:-${cfg.imageHostPath}}"
+      source_url="''${SOURCE_URL:-${cfg.imageSync.sourceUrl}}"
+      baked_image="''${BAKED_IMAGE:-${cfg.runnerImage}}"
+      runner_image_name="''${RUNNER_IMAGE_NAME:-${cfg.runnerImageName}}"
+      image_signer="''${IMAGE_SIGNER:-${cfg.imageSync.imageSigner}}"
+      image_signer_issuer="''${IMAGE_SIGNER_ISSUER:-${cfg.imageSync.imageSignerIssuer}}"
+
+      mkdir -p "$sync_dir"
+      work_tmp="$(mktemp -d)"
+      cleanup_tmp() {
+        rm -rf "$work_tmp"
+        rm -f "$sync_dir"/.tmp-*.tar "$sync_dir"/.tmp-current-* "$sync_dir"/.tmp-previous-*
+      }
+      trap cleanup_tmp EXIT
+
+      if [ -z "''${HOME:-}" ] || [ ! -w "''${HOME:-}" ]; then
+        export HOME="$work_tmp"
+      fi
+
+      # Seed current with the baked image on first run so a slot never lacks an image.
+      if [ ! -e "$sync_dir/current" ]; then
+        if [ ! -f "$sync_dir/baked.tar" ]; then
+          cp -f "$baked_image" "$sync_dir/.tmp-baked.tar"
+          chmod 0644 "$sync_dir/.tmp-baked.tar"
+          mv -f "$sync_dir/.tmp-baked.tar" "$sync_dir/baked.tar"
+        fi
+        tmp_seed="$sync_dir/.tmp-current-$$"
+        ln -s "baked.tar" "$tmp_seed"
+        mv -T "$tmp_seed" "$sync_dir/current"
+        echo "seed: linked current -> baked.tar"
+      fi
+
+      src_file="$work_tmp/source.nix"
+      if ! curl -fsSL "$source_url" -o "$src_file"; then
+        echo "error: failed to fetch source from $source_url" >&2
+        exit 1
+      fi
+
+      candidates="$(grep -oE 'quay\.io/peasant-labs/github-runner@sha256:[^"[:space:]]+' "$src_file" || true)"
+      if [ -z "$candidates" ]; then
+        echo "error: no imageRef digest found in $source_url" >&2
+        exit 1
+      fi
+      match_count="$(printf '%s\n' "$candidates" | wc -l)"
+      if [ "$match_count" -ne 1 ]; then
+        echo "error: expected 1 imageRef digest, found $match_count" >&2
+        exit 1
+      fi
+      if ! printf '%s\n' "$candidates" | grep -qE '^quay\.io/peasant-labs/github-runner@sha256:[0-9a-f]{64}$'; then
+        echo "error: malformed imageRef digest: $candidates" >&2
+        exit 1
+      fi
+
+      image_ref="$candidates"
+      repo="''${image_ref%@*}"
+      digest="''${image_ref#*@}"
+      digest_hex="''${digest#sha256:}"
+      target_name="sha256-''${digest_hex}.tar"
+
+      current_target=""
+      if [ -L "$sync_dir/current" ]; then
+        current_target="$(readlink "$sync_dir/current")"
+      fi
+
+      if [ "$current_target" = "$target_name" ] && [ -s "$sync_dir/$target_name" ]; then
+        echo "noop: current already points to $target_name"
+        exit 0
+      fi
+
+      if ! cosign verify \
+        --certificate-identity "$image_signer" \
+        --certificate-oidc-issuer "$image_signer_issuer" \
+        "$image_ref" >/dev/null; then
+        echo "error: cosign verification failed for $image_ref" >&2
+        exit 1
+      fi
+      echo "verified: $image_ref"
+
+      tmp_tar="$sync_dir/.tmp-''${target_name}"
+      rm -f "$tmp_tar"
+      if ! skopeo --insecure-policy copy \
+        "docker://''${repo}@''${digest}" \
+        "docker-archive:''${tmp_tar}:''${runner_image_name}"; then
+        rm -f "$tmp_tar"
+        echo "error: skopeo copy failed for $image_ref" >&2
+        exit 1
+      fi
+      if [ ! -s "$tmp_tar" ]; then
+        rm -f "$tmp_tar"
+        echo "error: copied archive is empty: $tmp_tar" >&2
+        exit 1
+      fi
+      chmod 0644 "$tmp_tar"
+      mv -f "$tmp_tar" "$sync_dir/$target_name"
+      echo "copied: $target_name"
+
+      if [ -n "$current_target" ] && [ "$current_target" != "$target_name" ]; then
+        tmp_prev="$sync_dir/.tmp-previous-$$"
+        ln -s "$current_target" "$tmp_prev"
+        mv -T "$tmp_prev" "$sync_dir/previous"
+        echo "previous: linked previous -> $current_target"
+      fi
+
+      tmp_curr="$sync_dir/.tmp-current-$$"
+      ln -s "$target_name" "$tmp_curr"
+      mv -T "$tmp_curr" "$sync_dir/current"
+      echo "updated: linked current -> $target_name"
+
+      curr_keep="$(basename "$(readlink "$sync_dir/current")")"
+      prev_keep=""
+      if [ -L "$sync_dir/previous" ]; then
+        prev_keep="$(basename "$(readlink "$sync_dir/previous")")"
+      fi
+
+      while IFS= read -r -d "" old_tar; do
+        name="$(basename "$old_tar")"
+        if [ "$name" = "$curr_keep" ] || [ "$name" = "$prev_keep" ]; then
+          continue
+        fi
+        rm -f "$old_tar"
+        echo "cleanup: removed $name"
+      done < <(find "$sync_dir" -maxdepth 1 -type f -name '*.tar' -mmin +60 -print0)
+    '';
+  };
 in
 {
   options.CUSTOM.virtualisation.runner-vm = {
@@ -92,6 +230,40 @@ in
       description = "Host directory holding one container-store disk image per slot.";
     };
 
+    imageHostPath = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/runner-vm/image";
+      description = "Host directory holding synced runner image tarballs, shared read-only into every runner VM.";
+    };
+
+    imageSync = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Sync and cosign-verify updated runner image tarballs from upstream without a system switch.";
+      };
+      sourceUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://raw.githubusercontent.com/peasant-labs/infra/main/modules/nixos/services/github-runner/default.nix";
+        description = "URL of the Nix module containing the pinned imageRef default digest.";
+      };
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "5min";
+        description = "Systemd timer interval (OnUnitActiveSec) for checking upstream runner image updates.";
+      };
+      imageSigner = lib.mkOption {
+        type = lib.types.str;
+        default = "https://github.com/peasant-labs/infra/.github/workflows/runner-image.yml@refs/heads/main";
+        description = "Expected Sigstore certificate identity (--certificate-identity) for cosign verification.";
+      };
+      imageSignerIssuer = lib.mkOption {
+        type = lib.types.str;
+        default = "https://token.actions.githubusercontent.com";
+        description = "Expected Sigstore OIDC issuer (--certificate-oidc-issuer) for cosign verification.";
+      };
+    };
+
     runnerImageName = lib.mkOption {
       type = lib.types.str;
       default = "quay.io/peasant-labs/github-runner:pinned";
@@ -164,6 +336,31 @@ in
       ] ++ map (i: "d ${cfg.jitHostPath}/runner-vm-${toString i} 0700 root root -") slots;
     }
 
+    (lib.mkIf cfg.imageSync.enable {
+      systemd.tmpfiles.rules = [
+        "d ${cfg.imageHostPath} 0755 root root -"
+      ];
+
+      systemd.services.microvm-runner-image-sync = {
+        description = "Sync and verify GitHub runner VM container image";
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${imageSyncScript}/bin/microvm-runner-image-sync";
+        };
+      };
+
+      systemd.timers.microvm-runner-image-sync = {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "1min";
+          OnUnitActiveSec = cfg.imageSync.interval;
+          Unit = "microvm-runner-image-sync.service";
+        };
+      };
+    })
+
     (lib.mkIf hasMicrovm {
       microvm.host.enable = true;
 
@@ -183,6 +380,8 @@ in
               cacheHostPath = cfg.cacheHostPath;
               jitHostPath = "${cfg.jitHostPath}/runner-vm-${toString i}";
               disksHostPath = cfg.disksHostPath;
+              imageHostPath = cfg.imageHostPath;
+              imageSyncEnable = cfg.imageSync.enable;
               mac = macFor i;
               inherit (cfg) runnerImage runnerImageName;
             };
