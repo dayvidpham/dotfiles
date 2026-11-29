@@ -22,6 +22,40 @@ let
   runnerRoot = "/var/lib/containers/runner";
   diskImage = "${cfg.disksHostPath}/runner-vm-${toString cfg.slot}.img";
 
+  # Load the synced runner image from the read-only share when available,
+  # falling back to the baked Nix-store tarball if current is missing,
+  # dangling, or fails to load. Only exits non-zero (powering off the slot)
+  # if the fallback load also fails.
+  runnerImageLoad = pkgs.writeShellApplication {
+    name = "runner-image-load";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.podman
+    ];
+    text = ''
+      set -euo pipefail
+
+      synced_current="''${RUNNER_IMAGE_CURRENT:-/run/runner-image/current}"
+      baked_image="''${RUNNER_IMAGE_BAKED:-${cfg.runnerImage}}"
+
+      if [ -e "$synced_current" ]; then
+        resolved="$(readlink -f "$synced_current")"
+        echo "runner-image-load: loading synced image $(basename "$resolved") from $synced_current"
+        if podman load -i "$resolved"; then
+          exit 0
+        fi
+        echo "runner-image-load: failed to load synced image $(basename "$resolved"), falling back to baked image $(basename "$baked_image")" >&2
+      elif [ -L "$synced_current" ]; then
+        echo "runner-image-load: $synced_current is dangling, falling back to baked image $(basename "$baked_image")"
+      else
+        echo "runner-image-load: $synced_current missing, falling back to baked image $(basename "$baked_image")"
+      fi
+
+      echo "runner-image-load: loading baked image $(basename "$baked_image")"
+      podman load -i "$baked_image"
+    '';
+  };
+
   # Copy only the server package's vendored upstream profile into the guest.
   # Check it against the same source's DefaultProfile before shipping it.
   runnerBuildSeccomp = pkgs.runCommand "runner-build-seccomp.json" {
@@ -127,6 +161,7 @@ in
 
   config = {
     system.stateVersion = "25.11";
+    system.build.runnerImageLoad = runnerImageLoad;
     networking.hostName = "runner-vm-${toString cfg.slot}";
 
     microvm = {
@@ -334,15 +369,7 @@ in
         # do not trim here or the reservation becomes sparse again.
         rm -rf /var/lib/containers/storage ${runnerRoot}
       '' + (if cfg.imageSyncEnable then ''
-        image_path=${cfg.runnerImage}
-        if [ -e /run/runner-image/current ]; then
-          resolved="$(readlink -f /run/runner-image/current)"
-          echo "runner-image-load: using synced image $(basename "$resolved") from /run/runner-image/current"
-          image_path="$resolved"
-        else
-          echo "runner-image-load: /run/runner-image/current missing, using baked image $(basename "$image_path")"
-        fi
-        "$podman" load -i "$image_path"
+        ${runnerImageLoad}/bin/runner-image-load
       '' else ''
         "$podman" load -i ${cfg.runnerImage}
       '') + ''

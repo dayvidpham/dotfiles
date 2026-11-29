@@ -50,6 +50,27 @@ let
         export HOME="$work_tmp"
       fi
 
+      cleanup_old_tarballs() {
+        local curr_keep=""
+        local prev_keep=""
+        if [ -L "$sync_dir/current" ]; then
+          curr_keep="$(basename "$(readlink "$sync_dir/current")")"
+        fi
+        if [ -L "$sync_dir/previous" ]; then
+          prev_keep="$(basename "$(readlink "$sync_dir/previous")")"
+        fi
+
+        while IFS= read -r -d "" old_tar; do
+          local name
+          name="$(basename "$old_tar")"
+          if [ "$name" = "$curr_keep" ] || [ "$name" = "$prev_keep" ]; then
+            continue
+          fi
+          rm -f "$old_tar"
+          echo "cleanup: removed $name"
+        done < <(find "$sync_dir" -maxdepth 1 -type f -name '*.tar' -mmin +60 -print0)
+      }
+
       # Seed current with the baked image on first run so a slot never lacks an image.
       if [ ! -e "$sync_dir/current" ]; then
         if [ ! -f "$sync_dir/baked.tar" ]; then
@@ -97,6 +118,7 @@ let
 
       if [ "$current_target" = "$target_name" ] && [ -s "$sync_dir/$target_name" ]; then
         echo "noop: current already points to $target_name"
+        cleanup_old_tarballs
         exit 0
       fi
 
@@ -111,7 +133,7 @@ let
 
       tmp_tar="$sync_dir/.tmp-''${target_name}"
       rm -f "$tmp_tar"
-      if ! skopeo --insecure-policy copy \
+      if ! skopeo --tmpdir "$work_tmp" --insecure-policy copy --src-no-creds \
         "docker://''${repo}@''${digest}" \
         "docker-archive:''${tmp_tar}:''${runner_image_name}"; then
         rm -f "$tmp_tar"
@@ -139,20 +161,7 @@ let
       mv -T "$tmp_curr" "$sync_dir/current"
       echo "updated: linked current -> $target_name"
 
-      curr_keep="$(basename "$(readlink "$sync_dir/current")")"
-      prev_keep=""
-      if [ -L "$sync_dir/previous" ]; then
-        prev_keep="$(basename "$(readlink "$sync_dir/previous")")"
-      fi
-
-      while IFS= read -r -d "" old_tar; do
-        name="$(basename "$old_tar")"
-        if [ "$name" = "$curr_keep" ] || [ "$name" = "$prev_keep" ]; then
-          continue
-        fi
-        rm -f "$old_tar"
-        echo "cleanup: removed $name"
-      done < <(find "$sync_dir" -maxdepth 1 -type f -name '*.tar' -mmin +60 -print0)
+      cleanup_old_tarballs
     '';
   };
 in
@@ -337,8 +346,17 @@ in
     }
 
     (lib.mkIf cfg.imageSync.enable {
+      # Dedicated unprivileged user owns the synced image directory (0755) so the
+      # microvm user cannot modify it while virtiofsd (running as root --readonly)
+      # and the guest can still read the 0644 tarballs and relative symlinks.
+      users.users.runner-image-sync = {
+        isSystemUser = true;
+        group = "runner-image-sync";
+      };
+      users.groups.runner-image-sync = {};
+
       systemd.tmpfiles.rules = [
-        "d ${cfg.imageHostPath} 0755 root root -"
+        "d ${cfg.imageHostPath} 0755 runner-image-sync runner-image-sync -"
       ];
 
       systemd.services.microvm-runner-image-sync = {
@@ -347,6 +365,24 @@ in
         after = [ "network-online.target" ];
         serviceConfig = {
           Type = "oneshot";
+          User = "runner-image-sync";
+          Group = "runner-image-sync";
+          CacheDirectory = "microvm-runner-image-sync";
+          Environment = [ "HOME=/var/cache/microvm-runner-image-sync" ];
+          ProtectSystem = "strict";
+          ReadWritePaths = [ cfg.imageHostPath ];
+          PrivateTmp = true;
+          ProtectHome = true;
+          NoNewPrivileges = true;
+          PrivateDevices = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+          RestrictSUIDSGID = true;
+          RestrictNamespaces = true;
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          CapabilityBoundingSet = "";
           ExecStart = "${imageSyncScript}/bin/microvm-runner-image-sync";
         };
       };
