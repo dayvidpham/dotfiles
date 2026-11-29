@@ -279,6 +279,10 @@ in
     programs.appimage.enable = true;
     programs.appimage.binfmt = true;
 
+    # Populate /bin/* and /usr/bin/* dynamically from PATH (e.g. /bin/bash for
+    # FHS scripts and sandboxed agent runners).
+    services.envfs.enable = true;
+
     ######################################
     # Greeter
     services.logind.settings.Login = {
