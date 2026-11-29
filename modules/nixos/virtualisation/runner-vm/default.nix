@@ -107,13 +107,13 @@ in
       '';
       default = pkgs.dockerTools.pullImage {
         imageName = "quay.io/peasant-labs/github-runner";
-        imageDigest = "sha256:2ed732ce969039005d32a279fe05ece6b312766c19372d9b0dbc04d863a8d39a";
+        imageDigest = "sha256:fc97067dfc97109967176d664b601d2f94fb60596ea02b41f07d64ff589f7fa6";
         finalImageTag = "pinned";
         os = "linux";
         arch = "amd64";
         # Output hash of the fetched image tarball; re-fetched and re-hashed
         # whenever the digest or the dockerTools implementation changes.
-        sha256 = "sha256-gwqaf2HO1ZEU6wWhaAMe7O+Sz4dDrsu1/5jfVp1cK8g=";
+        sha256 = "sha256-sJ4BoFi/jyYWGqf2ZNz80KQbTkWRqR0b2NdUVLScvHM=";
       };
     };
 
