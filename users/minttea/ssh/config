@@ -25,5 +25,7 @@ Host *.alliancecan.ca
 Host *
     ControlPath ~/.ssh/socket.%r@%h:%p
     ControlMaster auto
-    ControlPersist 2h
+    ControlPersist 24h
+    ServerAliveInterval 60
+    ServerAliveCountMax 5
 
