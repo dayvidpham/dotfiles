@@ -18,5 +18,6 @@
     ./clipse
     ./remote-audio
     ./dictated
+    ./easyeffects
   ];
 }

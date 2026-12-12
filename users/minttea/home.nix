@@ -87,6 +87,7 @@ rec {
 
   # Clipboard history (records only if its listener runs)
   CUSTOM.services.clipse.enable = true;
+  CUSTOM.services.easyeffects.enable = true;
 
   # NOTE: Hyprland
   CUSTOM.wayland.windowManager.hyprland = {
