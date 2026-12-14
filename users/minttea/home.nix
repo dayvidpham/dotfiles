@@ -153,11 +153,9 @@ rec {
     linear # Linear CLI tool
     tree # fs vis
     ranger # CLI file explorer
-    zathura # pdf viewer
     kdePackages.okular # fully-featured pdf viewer
     jq # CLI json explorer
     fastfetch # C implmentation of neofetch
-    mpv # CLI media player
     haruna # mpv Qt/QML frontend for mpv
     vimiv-qt # image viewer with vim bindings
     dragon-drop # X/Wayland drag and drop
@@ -340,6 +338,26 @@ rec {
     terminal = false;
     categories = [ "Graphics" "Viewer" ];
     mimeType = [ "image/*" ];
+  };
+
+  # CLI media player; installs the package and writes ~/.config/mpv/{mpv,input}.conf
+  programs.mpv = {
+    enable = true;
+    config = {
+      keep-open = "yes"; # pause on the last frame instead of closing
+    };
+    bindings = {
+      RIGHT = "seek 3";
+      LEFT = "seek -3";
+    };
+  };
+
+  # PDF viewer; installs the package and writes ~/.config/zathura/zathurarc
+  programs.zathura = {
+    enable = true;
+    options = {
+      selection-clipboard = "clipboard";
+    };
   };
 
   programs.firefox.enable = true;

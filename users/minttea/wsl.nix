@@ -70,7 +70,6 @@ rec {
     # Utils
     tree # fs vis
     ranger # CLI file explorer
-    zathura # pdf viewer
     jq # CLI json explorer
     fastfetch # C implmentation of neofetch
     nvtopPackages.full # htop but for GPUs
@@ -194,6 +193,14 @@ rec {
   };
 
   programs.firefox.enable = true;
+
+  # PDF viewer; installs the package and writes ~/.config/zathura/zathurarc
+  programs.zathura = {
+    enable = true;
+    options = {
+      selection-clipboard = "clipboard";
+    };
+  };
 
   CUSTOM.programs.ghostty.enable = true;
 
